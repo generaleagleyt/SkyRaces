@@ -1,20 +1,23 @@
 using Mutagen.Bethesda;
-using Mutagen.Bethesda.Synthesis;
-using Mutagen.Bethesda.Skyrim;
 using Mutagen.Bethesda.Plugins;
+using Mutagen.Bethesda.Plugins.Analysis.DI;
+using Mutagen.Bethesda.Plugins.Binary.Parameters;
 using Mutagen.Bethesda.Plugins.Records;
-using Noggog;
-using System.IO;
+using Mutagen.Bethesda.Skyrim;
+using Mutagen.Bethesda.Synthesis;
 using Mutagen.Bethesda.Synthesis.Settings;
-using System.Linq;
-using System.Threading.Tasks;
-using System.Collections.Generic;
+using Noggog;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace SkyRaces
 {
     public class PatcherSettings
     {
+        [SynthesisSettingName("Force ESP Splitting")]
+        [SynthesisTooltip("If you encounter 'Too Many Masters' Synthesis error, enable this option to split the final ESP.")]
+        public bool ForceEspSplitting { get; set; } = false;
+
         [SynthesisSettingName("Template Mods")]
         [SynthesisTooltip("Mods providing appearance templates (e.g., KZstyle-ARG.esp, FluffArgonians.esp). Add as many as you like.")]
         public HashSet<ModKey> ReplacerMods { get; set; } = [];
@@ -28,12 +31,20 @@ namespace SkyRaces
         public HashSet<string> TemplateRaces { get; set; } = [];
 
         [SynthesisSettingName("Output Folder")]
-        [SynthesisTooltip("Folder for facegen output and temp data (e.g., C:\\Skyrim\\Data\\BeastLady). Required; defaults to Data\\BeastLady if empty.")]
-        public string OutputFolder { get; set; } = "  ";
+        [SynthesisTooltip("Folder for facegen output and temp data (e.g., C:\\Skyrim\\Data\\BeastLady). Required.")]
+        public string OutputFolder { get; set; } = "   ";
 
         [SynthesisSettingName("Preserve Last Run Appearances")]
         [SynthesisTooltip("If enabled, NPCs will reuse the exact templates assigned to them in the previous run, preventing random reassignment.")]
         public bool PreserveLastRunAppearances { get; set; } = false;
+
+        [SynthesisSettingName("Patch Chance Percentage")]
+        [SynthesisTooltip("The percentage chance (0-100) that an eligible NPC will be patched. If 'Preserve Last Run Appearances' is enabled, NPCs that were patched in the previous run will always be patched again, bypassing this chance.")]
+        public float PatchChancePercentage { get; set; } = 100f;
+
+        [SynthesisSettingName("Patch Non-Unique NPCs Only")]
+        [SynthesisTooltip("If enabled, only NPCs without the IsUnique flag are patched. Great for protecting named characters, merchants, and quest NPCs from getting random faces/races.")]
+        public bool PatchNonUniqueOnly { get; set; } = false;
 
         [SynthesisSettingName("Target Mods to Patch")]
         [SynthesisTooltip("Mods to scan for NPCs to patch. Leave empty to scan the entire load order.")]
@@ -45,6 +56,11 @@ namespace SkyRaces
 
         [SynthesisSettingName("NPCs to Exclude from Patching")]
         [SynthesisTooltip("Specific NPCs to skip patching.")]
+
+        public bool FlagOutputAsEsl { get; set; } = false;
+
+        [SynthesisSettingName("Patch Only Female NPCs")]
+        [SynthesisTooltip("If enabled, the patcher will ONLY patch female NPCs from 'Female Target Mods' and will skip all male NPCs. If disabled, males are patched as usual (plus females if any mods are listed).")]
         public List<IFormLinkGetter<INpcGetter>> NpcsToExcludeFromPatching { get; set; } = [];
     }
 
@@ -95,36 +111,6 @@ namespace SkyRaces
             }
         }
 
-        private static void ClearPreviousFacegenFiles(string outputFolder)
-        {
-            var facegeomPath = Path.Combine(outputFolder, "meshes", "actors", "character", "facegendata", "facegeom");
-            var facetintPath = Path.Combine(outputFolder, "textures", "actors", "character", "facegendata", "facetint");
-
-            try
-            {
-                if (Directory.Exists(facegeomPath))
-                {
-                    foreach (var dir in Directory.GetDirectories(facegeomPath))
-                    {
-                        Directory.Delete(dir, true);
-                        Console.WriteLine($"Deleted facegen folder: {dir}");
-                    }
-                }
-                if (Directory.Exists(facetintPath))
-                {
-                    foreach (var dir in Directory.GetDirectories(facetintPath))
-                    {
-                        Directory.Delete(dir, true);
-                        Console.WriteLine($"Deleted facegen folder: {dir}");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Warning: Failed to clear previous facegen files: {ex.Message}. Continuing with patching.");
-            }
-        }
-
         public static void Patch(IPatcherState<ISkyrimMod, ISkyrimModGetter> state)
         {
             var settings = Settings.Value;
@@ -133,11 +119,12 @@ namespace SkyRaces
             // Validate output folder
             if (string.IsNullOrEmpty(settings.OutputFolder))
             {
-                throw new Exception("Output Folder is not specified. Specify a folder to prevent accidental deletion of original facegen files.");
+                throw new Exception("Output Folder is not specified. Please specify a folder for facegen output.");
             }
+
             if (Path.GetFullPath(settings.OutputFolder).Equals(Path.GetFullPath(state.DataFolderPath), StringComparison.OrdinalIgnoreCase))
             {
-                throw new Exception("Output Folder cannot be the game's Data folder to prevent deletion of original facegen files.");
+                throw new Exception("Output Folder cannot be the game's Data folder. This would permanently overwrite original facegen files. Please use a separate mod folder.");
             }
 
             // Validate Template Mods
@@ -205,9 +192,6 @@ namespace SkyRaces
                     Console.WriteLine($"Error loading {tempTemplatesPath}: {ex.Message}. Starting with an empty temp cache.");
                 }
             }
-
-            // Clear all previous facegen files
-            ClearPreviousFacegenFiles(outputFolder);
 
             // Define parts to copy
             var partsToCopy = new HashSet<string>
@@ -306,6 +290,14 @@ namespace SkyRaces
                     continue;
                 }
 
+                // === NEW: PATCH NON-UNIQUE ONLY ===
+                if (settings.PatchNonUniqueOnly && npc.Configuration.Flags.HasFlag(NpcConfiguration.Flag.Unique))
+                {
+                    filterReasons["Unique NPC"] = filterReasons.GetValueOrDefault("Unique NPC", 0) + 1;
+                    continue;
+                }
+                // ===================================
+
                 if (!patchEntireLoadOrder && !settings.TargetModsToPatch.Contains(npc.FormKey.ModKey))
                 {
                     filterReasons["Not in Target Mods"] = filterReasons.GetValueOrDefault("Not in Target Mods", 0) + 1;
@@ -349,16 +341,32 @@ namespace SkyRaces
 
                 if (!usePreserved)
                 {
+                    // === ROLL FOR PATCH CHANCE ===
+                    if (settings.PatchChancePercentage < 100f)
+                    {
+                        double roll = random.NextDouble() * 100.0;
+                        if (roll >= settings.PatchChancePercentage)
+                        {
+                            filterReasons["Failed Patch Chance Roll"] = filterReasons.GetValueOrDefault("Failed Patch Chance Roll", 0) + 1;
+
+                            // === LOGGING FOR FAILED ROLLS ===
+                            Console.WriteLine($"[Skipped - Failed Chance Roll] {npc.EditorID ?? "Unnamed"} ({npc.FormKey}) rolled {roll:F1}% (Threshold: {settings.PatchChancePercentage}%). Remaining original race.");
+                            // ================================
+
+                            continue; // Skip this NPC, they remain their original race
+                        }
+                    }
+                    // =============================
+
                     // Select random template from the combined pool of all specified mods/races
                     template = templates[random.Next(templates.Count)];
                 }
 
-                // === ADD THIS TO FIX THE 12 NULL REFERENCE ERRORS ===
+                // Null check to satisfy compiler and prevent errors
                 if (template == null)
                 {
                     continue;
                 }
-                // =====================================================
 
                 // Patch NPC
                 var patchedNpc = state.PatchMod.Npcs.GetOrAddAsOverride(npc);
@@ -470,6 +478,214 @@ namespace SkyRaces
             }
 
             Console.WriteLine($"\nSuccessfully patched {successfulPatches} NPCs with randomized templates from the combined pool.");
+
+            // Delete previous split ESP files to avoid stale files in load order
+            try
+            {
+                var espBaseName = state.PatchMod.ModKey.FileName.ToString().Replace(".esp", "");
+                var espPattern = $"{espBaseName}[0-9]+.esp";
+                foreach (var file in Directory.GetFiles(state.DataFolderPath, $"{espBaseName}*.esp"))
+                {
+                    if (Regex.IsMatch(Path.GetFileName(file), $@"^{espBaseName}_[0-9]+.esp$"))
+                    {
+                        File.Delete(file);
+                        Console.WriteLine($"Deleted previous split ESP: {file}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Warning: Failed to delete previous split ESP files: {ex.Message}. Continuing with patching.");
+            }
+
+            // Add a small delay to ensure file handles are released before Synthesis writes the output
+            Thread.Sleep(2000);
+
+            // Check if splitting is needed based on settings or master count
+            if (Settings.Value.ForceEspSplitting)
+            {
+                Console.WriteLine("Force ESP Splitting enabled. Splitting output ESP...");
+                var splitter = new MultiModFileSplitter();
+                var splitMods = splitter.Split<ISkyrimMod, ISkyrimModGetter>(state.PatchMod, 250).ToList();
+                Console.WriteLine($"Split into {splitMods.Count} mods:");
+
+                foreach (var mod in splitMods)
+                {
+                    mod.MasterReferences.Clear();
+                    mod.MasterReferences.AddRange(state.PatchMod.MasterReferences.Select(m => m.DeepCopy()));
+                }
+
+                if (settings.FlagOutputAsEsl)
+                {
+                    foreach (var mod in splitMods)
+                    {
+                        bool canBeEsl = true;
+                        uint newRecordCount = 0;
+
+                        foreach (var rec in mod.EnumerateMajorRecords())
+                        {
+                            if (rec.FormKey.ModKey.Equals(mod.ModKey))
+                            {
+                                newRecordCount++;
+                                if (rec.FormKey.ID < 0x800 || rec.FormKey.ID > 0xFFF)
+                                {
+                                    canBeEsl = false;
+                                    Console.WriteLine($"Cannot flag split ESP as ESL: New record {rec.FormKey} has FormID outside ESL range (0x800 to 0xFFF).");
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (newRecordCount > 2048)
+                        {
+                            canBeEsl = false;
+                            Console.WriteLine($"Cannot flag split ESP as ESL: Exceeds 2048 new records (found {newRecordCount}).");
+                        }
+
+                        if (canBeEsl)
+                        {
+                            mod.ModHeader.Flags |= SkyrimModHeader.HeaderFlag.Small;
+                            Console.WriteLine($"Flagged split ESP as ESL.");
+                        }
+                    }
+                }
+
+                for (int i = 0; i < splitMods.Count; i++)
+                {
+                    var mod = splitMods[i];
+                    string outputFileName = i == 0
+                        ? state.PatchMod.ModKey.FileName.ToString()
+                        : $"{state.PatchMod.ModKey.FileName.ToString().Replace(".esp", "")}_{i + 1}.esp";
+                    Console.WriteLine($"Using Synthesis naming: {outputFileName}");
+
+                    var recordCount = mod.EnumerateMajorRecords().Count();
+                    Console.WriteLine($"Mod {i}: {outputFileName}, Records: {recordCount}");
+
+                    mod.WriteToBinary(
+                        Path.Combine(state.DataFolderPath, outputFileName),
+                        new BinaryWriteParameters { ModKey = ModKeyOption.NoCheck });
+                }
+                Console.WriteLine("Data Folder Path: " + state.DataFolderPath);
+                throw new Exception("This error indicates that the patcher ran successfully. The final ESP was split due to Force ESP Splitting or master count. This error is intentional to prevent Synthesis from crashing and will be removed once ESP splitting is officially implemented in the Synthesis application.");
+            }
+            else
+            {
+                var contributingMods = new HashSet<ModKey>();
+                foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                {
+                    if (!rec.FormKey.ModKey.Equals(state.PatchMod.ModKey))
+                    {
+                        contributingMods.Add(rec.FormKey.ModKey);
+                    }
+                }
+                var masterCount = contributingMods.Count;
+                Console.WriteLine($"Calculated master count: {masterCount} (based on contributing mods)");
+                if (masterCount <= 250)
+                {
+                    // No splitting needed; let Synthesis handle the output naturally
+                    Console.WriteLine("No ESP splitting needed (master count under 250). Letting Synthesis write the output ESP.");
+
+                    if (settings.FlagOutputAsEsl)
+                    {
+                        bool canBeEsl = true;
+                        uint newRecordCount = 0;
+
+                        foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                        {
+                            if (rec.FormKey.ModKey.Equals(state.PatchMod.ModKey))
+                            {
+                                newRecordCount++;
+                                if (rec.FormKey.ID < 0x800 || rec.FormKey.ID > 0xFFF)
+                                {
+                                    canBeEsl = false;
+                                    Console.WriteLine($"Cannot flag output ESP as ESL: New record {rec.FormKey} has FormID outside ESL range (0x800 to 0xFFF).");
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (newRecordCount > 2048)
+                        {
+                            canBeEsl = false;
+                            Console.WriteLine($"Cannot flag output ESP as ESL: Exceeds 2048 new records (found {newRecordCount}).");
+                        }
+
+                        if (canBeEsl)
+                        {
+                            state.PatchMod.ModHeader.Flags |= SkyrimModHeader.HeaderFlag.Small;
+                            Console.WriteLine($"Flagged output ESP as ESL.");
+                        }
+                    }
+
+                    var recordCount = state.PatchMod.EnumerateMajorRecords().Count();
+                    Console.WriteLine($"Prepared single ESP for Synthesis output: Masters: {masterCount}, Records: {recordCount}");
+                }
+                else
+                {
+                    var splitter = new MultiModFileSplitter();
+                    var splitMods = splitter.Split<ISkyrimMod, ISkyrimModGetter>(state.PatchMod, 250).ToList();
+                    Console.WriteLine($"Split into {splitMods.Count} mods:");
+
+                    foreach (var mod in splitMods)
+                    {
+                        mod.MasterReferences.Clear();
+                        mod.MasterReferences.AddRange(state.PatchMod.MasterReferences.Select(m => m.DeepCopy()));
+                    }
+
+                    if (settings.FlagOutputAsEsl)
+                    {
+                        foreach (var mod in splitMods)
+                        {
+                            bool canBeEsl = true;
+                            uint newRecordCount = 0;
+
+                            foreach (var rec in mod.EnumerateMajorRecords())
+                            {
+                                if (rec.FormKey.ModKey.Equals(mod.ModKey))
+                                {
+                                    newRecordCount++;
+                                    if (rec.FormKey.ID < 0x800 || rec.FormKey.ID > 0xFFF)
+                                    {
+                                        canBeEsl = false;
+                                        Console.WriteLine($"Cannot flag split ESP as ESL: New record {rec.FormKey} has FormID outside ESL range (0x800 to 0xFFF).");
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (newRecordCount > 2048)
+                            {
+                                canBeEsl = false;
+                                Console.WriteLine($"Cannot flag split ESP as ESL: Exceeds 2048 new records (found {newRecordCount}).");
+                            }
+
+                            if (canBeEsl)
+                            {
+                                mod.ModHeader.Flags |= SkyrimModHeader.HeaderFlag.Small;
+                                Console.WriteLine($"Flagged split ESP as ESL.");
+                            }
+                        }
+                    }
+
+                    for (int i = 0; i < splitMods.Count; i++)
+                    {
+                        var mod = splitMods[i];
+                        string outputFileName = i == 0
+                            ? state.PatchMod.ModKey.FileName.ToString()
+                            : $"{state.PatchMod.ModKey.FileName.ToString().Replace(".esp", "")}_{i + 1}.esp";
+                        Console.WriteLine($"Using Synthesis naming: {outputFileName}");
+
+                        var recordCount = mod.EnumerateMajorRecords().Count();
+                        Console.WriteLine($"Mod {i}: {outputFileName}, Records: {recordCount}");
+
+                        mod.WriteToBinary(
+                            Path.Combine(state.DataFolderPath, outputFileName),
+                            new BinaryWriteParameters { ModKey = ModKeyOption.NoCheck });
+                    }
+                    Console.WriteLine("Data Folder Path: " + state.DataFolderPath);
+                    throw new Exception("This error indicates that the patcher ran successfully. The final ESP was split due to Force ESP Splitting or master count. This error is intentional to prevent Synthesis from crashing and will be removed once ESP splitting is officially implemented in the Synthesis application.");
+                }
+            }
         }
     }
 }
