@@ -9,6 +9,7 @@ using Mutagen.Bethesda.Synthesis.Settings;
 using Noggog;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace SkyRaces
 {
@@ -54,13 +55,12 @@ namespace SkyRaces
         [SynthesisTooltip("Mods to skip during patching (e.g., mods with custom NPCs to preserve).")]
         public HashSet<ModKey> ModsToExcludeFromPatching { get; set; } = [];
 
-        [SynthesisSettingName("NPCs to Exclude from Patching")]
-        [SynthesisTooltip("Specific NPCs to skip patching.")]
-
+        [SynthesisSettingName("Flag Output Plugins as ESL")]
+        [SynthesisTooltip("If enabled, output plugins are flagged as ESL (Light Master) if they have 2048 or fewer new records.")]
         public bool FlagOutputAsEsl { get; set; } = false;
 
-        [SynthesisSettingName("Patch Only Female NPCs")]
-        [SynthesisTooltip("If enabled, the patcher will ONLY patch female NPCs from 'Female Target Mods' and will skip all male NPCs. If disabled, males are patched as usual (plus females if any mods are listed).")]
+        [SynthesisSettingName("NPCs to Exclude from Patching")]
+        [SynthesisTooltip("Specific NPCs to skip patching.")]
         public List<IFormLinkGetter<INpcGetter>> NpcsToExcludeFromPatching { get; set; } = [];
     }
 
@@ -175,7 +175,8 @@ namespace SkyRaces
             Console.WriteLine("Note: Facegen files must be loose (not in BSAs). Extract BSAs from the replacer mods if needed.");
 
             // Define path for temp templates JSON
-            var tempTemplatesPath = Path.Combine(outputFolder, "SkyRacesTempTemplates.json");
+            var espBaseName = Path.GetFileNameWithoutExtension(state.PatchMod.ModKey.FileName);
+            var tempTemplatesPath = Path.Combine(outputFolder, $"{espBaseName}TempTemplates.json");
 
             // Load temporary templates from previous run
             Dictionary<string, string> tempTemplates = [];
@@ -482,11 +483,11 @@ namespace SkyRaces
             // Delete previous split ESP files to avoid stale files in load order
             try
             {
-                var espBaseName = state.PatchMod.ModKey.FileName.ToString().Replace(".esp", "");
-                var espPattern = $"{espBaseName}[0-9]+.esp";
-                foreach (var file in Directory.GetFiles(state.DataFolderPath, $"{espBaseName}*.esp"))
+                var splitEspBaseName = state.PatchMod.ModKey.FileName.ToString().Replace(".esp", "");
+                var espPattern = $"{splitEspBaseName}[0-9]+.esp";
+                foreach (var file in Directory.GetFiles(state.DataFolderPath, $"{splitEspBaseName}*.esp"))
                 {
-                    if (Regex.IsMatch(Path.GetFileName(file), $@"^{espBaseName}_[0-9]+.esp$"))
+                    if (Regex.IsMatch(Path.GetFileName(file), $@"^{splitEspBaseName}_[0-9]+.esp$"))
                     {
                         File.Delete(file);
                         Console.WriteLine($"Deleted previous split ESP: {file}");
