@@ -15,9 +15,10 @@ namespace SkyRaces
 {
     public class PatcherSettings
     {
-        [SynthesisSettingName("Force ESP Splitting")]
-        [SynthesisTooltip("If you encounter 'Too Many Masters' Synthesis error, enable this option to split the final ESP.")]
-        public bool ForceEspSplitting { get; set; } = false;
+
+        [SynthesisSettingName("Output Folder")]
+        [SynthesisTooltip("Folder for facegen output and temp data (e.g., C:\\Skyrim\\Data\\BeastLady). Required.")]
+        public string OutputFolder { get; set; } = "   ";
 
         [SynthesisSettingName("Template Mods")]
         [SynthesisTooltip("Mods providing appearance templates (e.g., KZstyle-ARG.esp, FluffArgonians.esp). Add as many as you like.")]
@@ -30,10 +31,6 @@ namespace SkyRaces
         [SynthesisSettingName("Template Races")]
         [SynthesisTooltip("Races of templates in the Replacer Mods (e.g., ArgonianRaceKZ, HybridRace). Enter one or more race EditorIDs.")]
         public HashSet<string> TemplateRaces { get; set; } = [];
-
-        [SynthesisSettingName("Output Folder")]
-        [SynthesisTooltip("Folder for facegen output and temp data (e.g., C:\\Skyrim\\Data\\BeastLady). Required.")]
-        public string OutputFolder { get; set; } = "   ";
 
         [SynthesisSettingName("Preserve Last Run Appearances")]
         [SynthesisTooltip("If enabled, NPCs will reuse the exact templates assigned to them in the previous run, preventing random reassignment.")]
@@ -55,13 +52,17 @@ namespace SkyRaces
         [SynthesisTooltip("Mods to skip during patching (e.g., mods with custom NPCs to preserve).")]
         public HashSet<ModKey> ModsToExcludeFromPatching { get; set; } = [];
 
-        [SynthesisSettingName("Flag Output Plugins as ESL")]
-        [SynthesisTooltip("If enabled, output plugins are flagged as ESL (Light Master) if they have 2048 or fewer new records.")]
-        public bool FlagOutputAsEsl { get; set; } = false;
-
         [SynthesisSettingName("NPCs to Exclude from Patching")]
         [SynthesisTooltip("Specific NPCs to skip patching.")]
         public List<IFormLinkGetter<INpcGetter>> NpcsToExcludeFromPatching { get; set; } = [];
+
+        [SynthesisSettingName("Force ESP Splitting")]
+        [SynthesisTooltip("If you encounter 'Too Many Masters' Synthesis error, enable this option to split the final ESP.")]
+        public bool ForceEspSplitting { get; set; } = false;
+
+        [SynthesisSettingName("Flag Output Plugins as ESL")]
+        [SynthesisTooltip("If enabled, output plugins are flagged as ESL (Light Master) if they have 2048 or fewer new records.")]
+        public bool FlagOutputAsEsl { get; set; } = false;
     }
 
     public class Program
@@ -291,7 +292,7 @@ namespace SkyRaces
                     continue;
                 }
 
-                // === NEW: PATCH NON-UNIQUE ONLY ===
+                // PATCH NON-UNIQUE ONLY
                 if (settings.PatchNonUniqueOnly && npc.Configuration.Flags.HasFlag(NpcConfiguration.Flag.Unique))
                 {
                     filterReasons["Unique NPC"] = filterReasons.GetValueOrDefault("Unique NPC", 0) + 1;
@@ -330,7 +331,7 @@ namespace SkyRaces
                     {
                         var preservedIsFemale = preservedTemplate.Configuration.Flags.HasFlag(NpcConfiguration.Flag.Female);
 
-                        // Verify the preserved template is still valid (matches gender and is in our collected pool)
+                        // Verify if the preserved template is still valid (matches gender and is in our collected pool)
                         if (preservedIsFemale == isFemale && validTemplateFormKeys.Contains(preservedTemplate.FormKey))
                         {
                             template = preservedTemplate;
@@ -342,7 +343,7 @@ namespace SkyRaces
 
                 if (!usePreserved)
                 {
-                    // === ROLL FOR PATCH CHANCE ===
+                    // ROLL FOR PATCH CHANCE
                     if (settings.PatchChancePercentage < 100f)
                     {
                         double roll = random.NextDouble() * 100.0;
@@ -350,7 +351,7 @@ namespace SkyRaces
                         {
                             filterReasons["Failed Patch Chance Roll"] = filterReasons.GetValueOrDefault("Failed Patch Chance Roll", 0) + 1;
 
-                            // === LOGGING FOR FAILED ROLLS ===
+                            // LOGGING FOR FAILED ROLLS
                             Console.WriteLine($"[Skipped - Failed Chance Roll] {npc.EditorID ?? "Unnamed"} ({npc.FormKey}) rolled {roll:F1}% (Threshold: {settings.PatchChancePercentage}%). Remaining original race.");
                             // ================================
 
