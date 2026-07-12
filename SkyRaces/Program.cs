@@ -555,105 +555,114 @@ namespace SkyRaces
                     static string RecType(IMajorRecordGetter r) =>
                         r.GetType().Name.Replace("BinaryOverlay", "").Replace("Getter", "");
 
-                    // Absorb the chain. A record in mod A is sometimes only referenced AFTER
-                    // mod B (absorbed later) is pulled in - e.g. a head part's "Valid Races"
-                    // list or "Extra Parts". So we allow revisiting a mod across rounds, but we
-                    // NEVER re-copy a record that already exists in the patch (that was the cause
-                    // of the earlier corruption), which we detect via EditorID.
-                    int maxRounds = modsToAbsorb.Count + 5;
-                    bool progress = true;
-                    for (int round = 0; round < maxRounds && progress; round++)
+                    // Absorb, then remap, then repeat until nothing changes. Each remap can
+                    // free up a record that a previous absorb pass had to skip (its
+                    // collision-causing sibling is now redirected away), so the next absorb
+                    // pass can safely copy it. Looping drives the whole chain down to zero.
+                    int maxOuter = modsToAbsorb.Count + 5;
+                    for (int outer = 0; outer < maxOuter; outer++)
                     {
-                        progress = false;
+                        bool changedThisOuter = false;
 
-                        // EditorIDs of records we've already copied into the patch (patch-owned)
-                        var patchOwnedEids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        // --- Absorb pass -------------------------------------------------
+                        // Revisit mods across rounds, but NEVER re-copy a record that already
+                        // exists in the patch (detected via EditorID) - that caused corruption.
+                        int maxRounds = modsToAbsorb.Count + 5;
+                        bool progress = true;
+                        for (int round = 0; round < maxRounds && progress; round++)
+                        {
+                            progress = false;
+
+                            // EditorIDs of records we've already copied into the patch
+                            var patchOwnedEids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                                if (rec.FormKey.ModKey.Equals(state.PatchMod.ModKey) && rec.EditorID != null)
+                                    patchOwnedEids.Add(rec.EditorID);
+
+                            // Which chain mods are still referenced, and by which target records
+                            var referencedByMod = new Dictionary<ModKey, HashSet<FormKey>>();
+                            foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                                foreach (var link in rec.EnumerateFormLinks())
+                                {
+                                    if (link.IsNull) continue;
+                                    var mk = link.FormKey.ModKey;
+                                    if (!modsToAbsorb.Contains(mk)) continue;
+                                    if (!referencedByMod.TryGetValue(mk, out var set))
+                                    {
+                                        set = new HashSet<FormKey>();
+                                        referencedByMod[mk] = set;
+                                    }
+                                    set.Add(link.FormKey);
+                                }
+
+                            if (referencedByMod.Count == 0) break;
+
+                            foreach (var (mk, refs) in referencedByMod)
+                            {
+                                // Skip if re-absorbing would re-copy an already-copied record
+                                // (would collide on a duplicate EditorID and corrupt output).
+                                bool wouldCollide = false;
+                                foreach (var fk in refs)
+                                {
+                                    if (state.LinkCache.TryResolve<IMajorRecordGetter>(fk, out var r)
+                                        && r.EditorID != null && patchOwnedEids.Contains(r.EditorID))
+                                    {
+                                        wouldCollide = true;
+                                        break;
+                                    }
+                                }
+                                if (wouldCollide) continue;
+
+                                Console.WriteLine($"Absorbing {mk.FileName}...");
+                                try
+                                {
+                                    state.PatchMod.DuplicateFromOnlyReferenced(state.LinkCache, mk, out var _);
+                                    progress = true;
+                                    changedThisOuter = true;
+                                }
+                                catch (Exception ex)
+                                {
+                                    Console.WriteLine($"  Note: {mk.FileName}: {ex.Message}");
+                                }
+                            }
+                        }
+
+                        // --- Remap pass --------------------------------------------------
+                        // Some records copied in LATER still point at the ORIGINAL chain
+                        // record even though a COPY already exists (matched by type + EditorID).
+                        // Redirect those references onto the existing copies.
+                        var copyByKey = new Dictionary<(string Type, string Eid), FormKey>();
                         foreach (var rec in state.PatchMod.EnumerateMajorRecords())
-                            if (rec.FormKey.ModKey.Equals(state.PatchMod.ModKey) && rec.EditorID != null)
-                                patchOwnedEids.Add(rec.EditorID);
+                        {
+                            if (!rec.FormKey.ModKey.Equals(state.PatchMod.ModKey)) continue;
+                            if (rec.EditorID == null) continue;
+                            copyByKey[(RecType(rec), rec.EditorID)] = rec.FormKey;
+                        }
 
-                        // Which chain mods are still referenced, and by which target records
-                        var referencedByMod = new Dictionary<ModKey, HashSet<FormKey>>();
+                        var remap = new Dictionary<FormKey, FormKey>();
                         foreach (var rec in state.PatchMod.EnumerateMajorRecords())
                             foreach (var link in rec.EnumerateFormLinks())
                             {
                                 if (link.IsNull) continue;
-                                var mk = link.FormKey.ModKey;
-                                if (!modsToAbsorb.Contains(mk)) continue;
-                                if (!referencedByMod.TryGetValue(mk, out var set))
+                                if (!modsToAbsorb.Contains(link.FormKey.ModKey)) continue;
+                                if (remap.ContainsKey(link.FormKey)) continue;
+                                if (state.LinkCache.TryResolve<IMajorRecordGetter>(link.FormKey, out var orig)
+                                    && orig.EditorID != null
+                                    && copyByKey.TryGetValue((RecType(orig), orig.EditorID), out var copyFk))
                                 {
-                                    set = new HashSet<FormKey>();
-                                    referencedByMod[mk] = set;
-                                }
-                                set.Add(link.FormKey);
-                            }
-
-                        if (referencedByMod.Count == 0) break;
-
-                        foreach (var (mk, refs) in referencedByMod)
-                        {
-                            // Skip if re-absorbing would re-copy an already-copied record
-                            // (that would collide on a duplicate EditorID and corrupt output).
-                            bool wouldCollide = false;
-                            foreach (var fk in refs)
-                            {
-                                if (state.LinkCache.TryResolve<IMajorRecordGetter>(fk, out var r)
-                                    && r.EditorID != null && patchOwnedEids.Contains(r.EditorID))
-                                {
-                                    wouldCollide = true;
-                                    break;
+                                    remap[link.FormKey] = copyFk;
                                 }
                             }
-                            if (wouldCollide) continue;
 
-                            Console.WriteLine($"Absorbing {mk.FileName}...");
-                            try
-                            {
-                                state.PatchMod.DuplicateFromOnlyReferenced(state.LinkCache, mk, out var _);
-                                progress = true;
-                            }
-                            catch (Exception ex)
-                            {
-                                Console.WriteLine($"  Note: {mk.FileName}: {ex.Message}");
-                            }
-                        }
-                    }
-
-                    // Post-pass: some records copied in LATER still point at the ORIGINAL
-                    // chain record even though a COPY already exists in the patch (matched by
-                    // type + EditorID). Per-mod duplication cannot fix this by itself. Instead
-                    // of copying again (which would collide), redirect those references onto
-                    // the existing copies with a single remap.
-
-                    // Index every patch-owned copy by (type, EditorID)
-                    var copyByKey = new Dictionary<(string Type, string Eid), FormKey>();
-                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
-                    {
-                        if (!rec.FormKey.ModKey.Equals(state.PatchMod.ModKey)) continue;
-                        if (rec.EditorID == null) continue;
-                        copyByKey[(RecType(rec), rec.EditorID)] = rec.FormKey;
-                    }
-
-                    // Find lingering original references that have a matching copy, and remap
-                    var remap = new Dictionary<FormKey, FormKey>();
-                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
-                        foreach (var link in rec.EnumerateFormLinks())
+                        if (remap.Count > 0)
                         {
-                            if (link.IsNull) continue;
-                            if (!modsToAbsorb.Contains(link.FormKey.ModKey)) continue;
-                            if (remap.ContainsKey(link.FormKey)) continue;
-                            if (state.LinkCache.TryResolve<IMajorRecordGetter>(link.FormKey, out var orig)
-                                && orig.EditorID != null
-                                && copyByKey.TryGetValue((RecType(orig), orig.EditorID), out var copyFk))
-                            {
-                                remap[link.FormKey] = copyFk;
-                            }
+                            Console.WriteLine($"Remapping {remap.Count} dangling reference(s) onto existing in-patch copies...");
+                            state.PatchMod.RemapLinks(remap);
+                            changedThisOuter = true;
                         }
 
-                    if (remap.Count > 0)
-                    {
-                        Console.WriteLine($"Remapping {remap.Count} dangling reference(s) onto existing in-patch copies...");
-                        state.PatchMod.RemapLinks(remap);
+                        // Nothing was absorbed or remapped this round - we're done.
+                        if (!changedThisOuter) break;
                     }
 
                     // Final honesty check: pinpoint exactly what still references the chain mods
