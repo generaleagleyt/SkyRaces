@@ -307,7 +307,6 @@ namespace SkyRaces
                     filterReasons["Unique NPC"] = filterReasons.GetValueOrDefault("Unique NPC", 0) + 1;
                     continue;
                 }
-                // ===================================
 
                 if (!patchEntireLoadOrder && !settings.TargetModsToPatch.Contains(npc.FormKey.ModKey))
                 {
@@ -352,28 +351,23 @@ namespace SkyRaces
 
                 if (!usePreserved)
                 {
-                    // ROLL FOR PATCH CHANCE
+                    // Roll against the patch chance; NPCs that fail keep their original race
                     if (settings.PatchChancePercentage < 100f)
                     {
                         double roll = random.NextDouble() * 100.0;
                         if (roll >= settings.PatchChancePercentage)
                         {
                             filterReasons["Failed Patch Chance Roll"] = filterReasons.GetValueOrDefault("Failed Patch Chance Roll", 0) + 1;
-
-                            // LOGGING FOR FAILED ROLLS
                             Console.WriteLine($"[Skipped - Failed Chance Roll] {npc.EditorID ?? "Unnamed"} ({npc.FormKey}) rolled {roll:F1}% (Threshold: {settings.PatchChancePercentage}%). Remaining original race.");
-                            // ================================
-
-                            continue; // Skip this NPC, they remain their original race
+                            continue;
                         }
                     }
-                    // =============================
 
-                    // Select random template from the combined pool of all specified mods/races
+                    // Pick a random template from the combined pool
                     template = templates[random.Next(templates.Count)];
                 }
 
-                // Null check to satisfy compiler and prevent errors
+                // Safety: skip if no template ended up selected
                 if (template == null)
                 {
                     continue;
@@ -717,9 +711,9 @@ namespace SkyRaces
                                 Console.WriteLine($"    {targetDesc}  <--  referenced by {info.Count} record(s), e.g. {info.Example}");
                             }
                         }
-                        Console.WriteLine("\nWhy: these target records could not be pulled into the patch. This usually");
-                        Console.WriteLine("happens with circular references - a record absorbed LATER still links back");
-                        Console.WriteLine("to one of these, and it was already processed so it wasn't copied again.");
+                        Console.WriteLine("\nWhy: no copy of these records exists in the patch to redirect onto, so the");
+                        Console.WriteLine("references can't be dissolved (typically a tight circular reference). Add the");
+                        Console.WriteLine("listed mod to 'Do Not Merge These Mods' and keep it enabled.");
                     }
 
                     Console.WriteLine("--- Merge complete. Template mods and their dependencies can now be disabled. ---\n");
@@ -730,7 +724,6 @@ namespace SkyRaces
             try
             {
                 var splitEspBaseName = state.PatchMod.ModKey.FileName.ToString().Replace(".esp", "");
-                var espPattern = $"{splitEspBaseName}[0-9]+.esp";
                 foreach (var file in Directory.GetFiles(state.DataFolderPath, $"{splitEspBaseName}*.esp"))
                 {
                     if (Regex.IsMatch(Path.GetFileName(file), $@"^{splitEspBaseName}_[0-9]+.esp$"))
