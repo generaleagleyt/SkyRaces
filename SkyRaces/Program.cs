@@ -551,36 +551,67 @@ namespace SkyRaces
                     Console.WriteLine($"Found {modsToAbsorb.Count} mod(s) in the dependency chain:");
                     foreach (var mk in modsToAbsorb) Console.WriteLine($"  - {mk.FileName}");
 
-                    // Absorb each chain mod EXACTLY ONCE. Re-scan between passes so that
-                    // deeper dependencies (only referenced after their parent is absorbed)
-                    // get picked up in the right order — without ever re-copying a mod.
-                    var processed = new HashSet<ModKey>();
-                    for (int pass = 0; pass <= modsToAbsorb.Count; pass++)
+                    // Absorb the chain. A record in mod A is sometimes only referenced AFTER
+                    // mod B (absorbed later) is pulled in - e.g. a head part's "Valid Races"
+                    // list or "Extra Parts". So we allow revisiting a mod across rounds, but we
+                    // NEVER re-copy a record that already exists in the patch (that was the cause
+                    // of the earlier corruption), which we detect via EditorID.
+                    int maxRounds = modsToAbsorb.Count + 5;
+                    bool progress = true;
+                    for (int round = 0; round < maxRounds && progress; round++)
                     {
-                        var toDo = new HashSet<ModKey>();
+                        progress = false;
+
+                        // EditorIDs of records we've already copied into the patch (patch-owned)
+                        var patchOwnedEids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                            if (rec.FormKey.ModKey.Equals(state.PatchMod.ModKey) && rec.EditorID != null)
+                                patchOwnedEids.Add(rec.EditorID);
+
+                        // Which chain mods are still referenced, and by which target records
+                        var referencedByMod = new Dictionary<ModKey, HashSet<FormKey>>();
                         foreach (var rec in state.PatchMod.EnumerateMajorRecords())
                             foreach (var link in rec.EnumerateFormLinks())
                             {
                                 if (link.IsNull) continue;
                                 var mk = link.FormKey.ModKey;
-                                if (modsToAbsorb.Contains(mk) && !processed.Contains(mk))
-                                    toDo.Add(mk);
+                                if (!modsToAbsorb.Contains(mk)) continue;
+                                if (!referencedByMod.TryGetValue(mk, out var set))
+                                {
+                                    set = new HashSet<FormKey>();
+                                    referencedByMod[mk] = set;
+                                }
+                                set.Add(link.FormKey);
                             }
 
-                        if (toDo.Count == 0) break;
+                        if (referencedByMod.Count == 0) break;
 
-                        foreach (var mk in toDo)
+                        foreach (var (mk, refs) in referencedByMod)
                         {
+                            // Skip if re-absorbing would re-copy an already-copied record
+                            // (that would collide on a duplicate EditorID and corrupt output).
+                            bool wouldCollide = false;
+                            foreach (var fk in refs)
+                            {
+                                if (state.LinkCache.TryResolve<IMajorRecordGetter>(fk, out var r)
+                                    && r.EditorID != null && patchOwnedEids.Contains(r.EditorID))
+                                {
+                                    wouldCollide = true;
+                                    break;
+                                }
+                            }
+                            if (wouldCollide) continue;
+
                             Console.WriteLine($"Absorbing {mk.FileName}...");
                             try
                             {
                                 state.PatchMod.DuplicateFromOnlyReferenced(state.LinkCache, mk, out var _);
+                                progress = true;
                             }
                             catch (Exception ex)
                             {
                                 Console.WriteLine($"  Note: {mk.FileName}: {ex.Message}");
                             }
-                            processed.Add(mk); // never absorb the same mod twice
                         }
                     }
 
