@@ -584,19 +584,65 @@ namespace SkyRaces
                         }
                     }
 
-                    // Final honesty check
-                    var leftover = new HashSet<ModKey>();
-                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
-                        foreach (var link in rec.EnumerateFormLinks())
-                            if (!link.IsNull && modsToAbsorb.Contains(link.FormKey.ModKey))
-                                leftover.Add(link.FormKey.ModKey);
+                    // Final honesty check: pinpoint exactly what still references the chain mods
+                    // Local helper to clean up Mutagen's type names for logging
+                    static string RecType(IMajorRecordGetter r) =>
+                        r.GetType().Name.Replace("BinaryOverlay", "").Replace("Getter", "");
 
-                    if (leftover.Count == 0)
+                    // Group lingering references by the target record they point at
+                    var lingeringByMod = new Dictionary<ModKey, Dictionary<FormKey, (int Count, string Example)>>();
+                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                    {
+                        foreach (var link in rec.EnumerateFormLinks())
+                        {
+                            if (link.IsNull) continue;
+                            var targetMk = link.FormKey.ModKey;
+                            if (!modsToAbsorb.Contains(targetMk)) continue;
+
+                            if (!lingeringByMod.TryGetValue(targetMk, out var targets))
+                            {
+                                targets = new Dictionary<FormKey, (int, string)>();
+                                lingeringByMod[targetMk] = targets;
+                            }
+
+                            var referrer = $"{rec.EditorID ?? "(no EditorID)"} [{RecType(rec)}:{rec.FormKey.IDString()}]";
+                            if (!targets.TryGetValue(link.FormKey, out var entry))
+                                entry = (0, referrer);
+                            entry.Count++;
+                            targets[link.FormKey] = entry;
+                        }
+                    }
+
+                    if (lingeringByMod.Count == 0)
+                    {
                         Console.WriteLine("All template-chain mods fully absorbed - safe to disable them.");
+                    }
                     else
                     {
                         Console.WriteLine("WARNING: These mods are STILL referenced and must remain ENABLED:");
-                        foreach (var mk in leftover) Console.WriteLine($"  - {mk.FileName}");
+                        foreach (var (mk, targets) in lingeringByMod)
+                        {
+                            Console.WriteLine($"\n  {mk.FileName} - {targets.Count} record(s) still referenced:");
+                            int shown = 0;
+                            foreach (var (targetFk, info) in targets)
+                            {
+                                if (shown++ >= 20)
+                                {
+                                    Console.WriteLine($"    ... and {targets.Count - 20} more record(s).");
+                                    break;
+                                }
+
+                                // Describe the target record itself
+                                string targetDesc = targetFk.ToString();
+                                if (state.LinkCache.TryResolve<IMajorRecordGetter>(targetFk, out var target))
+                                    targetDesc = $"{target.EditorID ?? "(no EditorID)"} [{RecType(target)}:{targetFk.IDString()}]";
+
+                                Console.WriteLine($"    {targetDesc}  <--  referenced by {info.Count} record(s), e.g. {info.Example}");
+                            }
+                        }
+                        Console.WriteLine("\nWhy: these target records could not be pulled into the patch. This usually");
+                        Console.WriteLine("happens with circular references - a record absorbed LATER still links back");
+                        Console.WriteLine("to one of these, and it was already processed so it wasn't copied again.");
                     }
 
                     Console.WriteLine("--- Merge complete. Template mods and their dependencies can now be disabled. ---\n");
