@@ -20,6 +20,14 @@ namespace SkyRaces
         [SynthesisTooltip("Folder for facegen output and temp data (e.g., C:\\Skyrim\\Data\\BeastLady). Required.")]
         public string OutputFolder { get; set; } = "   ";
 
+        [SynthesisSettingName("Merge Template Mods into Output")]
+        [SynthesisTooltip("If enabled, all records used from the Template Mods are copied into the SkyRaces output, so you can DISABLE the Template Mods afterward to free plugin slots. Note: increases the output plugin's record count.")]
+        public bool MergeTemplateMods { get; set; } = false;
+
+        [SynthesisSettingName("Do Not Merge These Mods")]
+        [SynthesisTooltip("Mods that will NEVER be absorbed even if referenced by templates (they stay as masters). Base-game masters are always protected. Add shared-resource mods here (e.g., a hair pack used by many other NPCs) that you intend to keep enabled.")]
+        public HashSet<ModKey> MergeExclusions { get; set; } = [];
+
         [SynthesisSettingName("Template Mods")]
         [SynthesisTooltip("Mods providing appearance templates (e.g., KZstyle-ARG.esp, FluffArgonians.esp). Add as many as you like.")]
         public HashSet<ModKey> ReplacerMods { get; set; } = [];
@@ -206,6 +214,7 @@ namespace SkyRaces
             var skippedTemplates = new Dictionary<string, string>();
             var filterReasons = new Dictionary<string, int>();
             var fileCopyOperations = new List<(string SourcePath, string DestPath)>();
+            var appearanceSeeds = new HashSet<FormKey>();
             var random = new Random();
             int successfulPatches = 0;
 
@@ -298,7 +307,6 @@ namespace SkyRaces
                     filterReasons["Unique NPC"] = filterReasons.GetValueOrDefault("Unique NPC", 0) + 1;
                     continue;
                 }
-                // ===================================
 
                 if (!patchEntireLoadOrder && !settings.TargetModsToPatch.Contains(npc.FormKey.ModKey))
                 {
@@ -343,28 +351,23 @@ namespace SkyRaces
 
                 if (!usePreserved)
                 {
-                    // ROLL FOR PATCH CHANCE
+                    // Roll against the patch chance; NPCs that fail keep their original race
                     if (settings.PatchChancePercentage < 100f)
                     {
                         double roll = random.NextDouble() * 100.0;
                         if (roll >= settings.PatchChancePercentage)
                         {
                             filterReasons["Failed Patch Chance Roll"] = filterReasons.GetValueOrDefault("Failed Patch Chance Roll", 0) + 1;
-
-                            // LOGGING FOR FAILED ROLLS
                             Console.WriteLine($"[Skipped - Failed Chance Roll] {npc.EditorID ?? "Unnamed"} ({npc.FormKey}) rolled {roll:F1}% (Threshold: {settings.PatchChancePercentage}%). Remaining original race.");
-                            // ================================
-
-                            continue; // Skip this NPC, they remain their original race
+                            continue;
                         }
                     }
-                    // =============================
 
-                    // Select random template from the combined pool of all specified mods/races
+                    // Pick a random template from the combined pool
                     template = templates[random.Next(templates.Count)];
                 }
 
-                // Null check to satisfy compiler and prevent errors
+                // Safety: skip if no template ended up selected
                 if (template == null)
                 {
                     continue;
@@ -413,6 +416,17 @@ namespace SkyRaces
                 if (partsToCopy.Contains("HCLF") && template.HairColor != null) patchedNpc.HairColor.SetTo(template.HairColor);
                 if (partsToCopy.Contains("NAM7")) patchedNpc.Weight = template.Weight != 0.0f ? template.Weight : 50.0f;
                 if (partsToCopy.Contains("NAM6")) patchedNpc.Race.SetTo(template.Race); // This changes the NPC's actual race to match the template!
+
+                // Collect appearance links as seeds for dependency-chain merging
+                if (settings.MergeTemplateMods)
+                {
+                    if (!template.Race.IsNull) appearanceSeeds.Add(template.Race.FormKey);
+                    foreach (var hp in template.HeadParts)
+                        if (!hp.IsNull) appearanceSeeds.Add(hp.FormKey);
+                    if (!template.WornArmor.IsNull) appearanceSeeds.Add(template.WornArmor.FormKey);
+                    if (!template.HeadTexture.IsNull) appearanceSeeds.Add(template.HeadTexture.FormKey);
+                    if (!template.HairColor.IsNull) appearanceSeeds.Add(template.HairColor.FormKey);
+                }
 
                 // Copy facegen files
                 var npcFid = npc.FormKey.IDString();
@@ -481,11 +495,235 @@ namespace SkyRaces
 
             Console.WriteLine($"\nSuccessfully patched {successfulPatches} NPCs with randomized templates from the combined pool.");
 
+            // Merge the entire template dependency chain into the output so template mods
+            // AND their dependencies can be disabled afterward.
+            if (settings.MergeTemplateMods)
+            {
+                Console.WriteLine("\n--- Merging template dependency chain into output ---");
+
+                // Mods we must never absorb (kept as masters)
+                var protectedMods = new HashSet<ModKey>
+    {
+        ModKey.FromNameAndExtension("Skyrim.esm"),
+        ModKey.FromNameAndExtension("Update.esm"),
+        ModKey.FromNameAndExtension("Dawnguard.esm"),
+        ModKey.FromNameAndExtension("HearthFires.esm"),
+        ModKey.FromNameAndExtension("Dragonborn.esm"),
+    };
+                protectedMods.UnionWith(settings.MergeExclusions);
+
+                // Walk the reference graph from the copied appearance links
+                var modsToAbsorb = new HashSet<ModKey>();
+                var visited = new HashSet<FormKey>();
+                var toProcess = new Queue<FormKey>(appearanceSeeds);
+
+                while (toProcess.Count > 0)
+                {
+                    var fk = toProcess.Dequeue();
+                    if (fk.IsNull || !visited.Add(fk)) continue;
+
+                    var mk = fk.ModKey;
+                    if (mk == state.PatchMod.ModKey || protectedMods.Contains(mk)) continue;
+
+                    modsToAbsorb.Add(mk);
+
+                    if (state.LinkCache.TryResolve<IMajorRecordGetter>(fk, out var rec))
+                    {
+                        foreach (var link in rec.EnumerateFormLinks())
+                        {
+                            if (!link.IsNull) toProcess.Enqueue(link.FormKey);
+                        }
+                    }
+                }
+
+                if (modsToAbsorb.Count == 0)
+                {
+                    Console.WriteLine("No external template dependencies found to merge.");
+                }
+                else
+                {
+                    Console.WriteLine($"Found {modsToAbsorb.Count} mod(s) in the dependency chain:");
+                    foreach (var mk in modsToAbsorb) Console.WriteLine($"  - {mk.FileName}");
+
+                    // Local helper to clean up Mutagen's type names for logging
+                    static string RecType(IMajorRecordGetter r) =>
+                        r.GetType().Name.Replace("BinaryOverlay", "").Replace("Getter", "");
+
+                    // Absorb, then remap, then repeat until nothing changes. Each remap can
+                    // free up a record that a previous absorb pass had to skip (its
+                    // collision-causing sibling is now redirected away), so the next absorb
+                    // pass can safely copy it. Looping drives the whole chain down to zero.
+                    int maxOuter = modsToAbsorb.Count + 5;
+                    for (int outer = 0; outer < maxOuter; outer++)
+                    {
+                        bool changedThisOuter = false;
+
+                        // --- Absorb pass -------------------------------------------------
+                        // Revisit mods across rounds, but NEVER re-copy a record that already
+                        // exists in the patch (detected via EditorID) - that caused corruption.
+                        int maxRounds = modsToAbsorb.Count + 5;
+                        bool progress = true;
+                        for (int round = 0; round < maxRounds && progress; round++)
+                        {
+                            progress = false;
+
+                            // EditorIDs of records we've already copied into the patch
+                            var patchOwnedEids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                                if (rec.FormKey.ModKey.Equals(state.PatchMod.ModKey) && rec.EditorID != null)
+                                    patchOwnedEids.Add(rec.EditorID);
+
+                            // Which chain mods are still referenced, and by which target records
+                            var referencedByMod = new Dictionary<ModKey, HashSet<FormKey>>();
+                            foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                                foreach (var link in rec.EnumerateFormLinks())
+                                {
+                                    if (link.IsNull) continue;
+                                    var mk = link.FormKey.ModKey;
+                                    if (!modsToAbsorb.Contains(mk)) continue;
+                                    if (!referencedByMod.TryGetValue(mk, out var set))
+                                    {
+                                        set = new HashSet<FormKey>();
+                                        referencedByMod[mk] = set;
+                                    }
+                                    set.Add(link.FormKey);
+                                }
+
+                            if (referencedByMod.Count == 0) break;
+
+                            foreach (var (mk, refs) in referencedByMod)
+                            {
+                                // Skip if re-absorbing would re-copy an already-copied record
+                                // (would collide on a duplicate EditorID and corrupt output).
+                                bool wouldCollide = false;
+                                foreach (var fk in refs)
+                                {
+                                    if (state.LinkCache.TryResolve<IMajorRecordGetter>(fk, out var r)
+                                        && r.EditorID != null && patchOwnedEids.Contains(r.EditorID))
+                                    {
+                                        wouldCollide = true;
+                                        break;
+                                    }
+                                }
+                                if (wouldCollide) continue;
+
+                                Console.WriteLine($"Absorbing {mk.FileName}...");
+                                try
+                                {
+                                    state.PatchMod.DuplicateFromOnlyReferenced(state.LinkCache, mk, out var _);
+                                    progress = true;
+                                    changedThisOuter = true;
+                                }
+                                catch (Exception ex)
+                                {
+                                    Console.WriteLine($"  Note: {mk.FileName}: {ex.Message}");
+                                }
+                            }
+                        }
+
+                        // --- Remap pass --------------------------------------------------
+                        // Some records copied in LATER still point at the ORIGINAL chain
+                        // record even though a COPY already exists (matched by type + EditorID).
+                        // Redirect those references onto the existing copies.
+                        var copyByKey = new Dictionary<(string Type, string Eid), FormKey>();
+                        foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                        {
+                            if (!rec.FormKey.ModKey.Equals(state.PatchMod.ModKey)) continue;
+                            if (rec.EditorID == null) continue;
+                            copyByKey[(RecType(rec), rec.EditorID)] = rec.FormKey;
+                        }
+
+                        var remap = new Dictionary<FormKey, FormKey>();
+                        foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                            foreach (var link in rec.EnumerateFormLinks())
+                            {
+                                if (link.IsNull) continue;
+                                if (!modsToAbsorb.Contains(link.FormKey.ModKey)) continue;
+                                if (remap.ContainsKey(link.FormKey)) continue;
+                                if (state.LinkCache.TryResolve<IMajorRecordGetter>(link.FormKey, out var orig)
+                                    && orig.EditorID != null
+                                    && copyByKey.TryGetValue((RecType(orig), orig.EditorID), out var copyFk))
+                                {
+                                    remap[link.FormKey] = copyFk;
+                                }
+                            }
+
+                        if (remap.Count > 0)
+                        {
+                            Console.WriteLine($"Remapping {remap.Count} dangling reference(s) onto existing in-patch copies...");
+                            state.PatchMod.RemapLinks(remap);
+                            changedThisOuter = true;
+                        }
+
+                        // Nothing was absorbed or remapped this round - we're done.
+                        if (!changedThisOuter) break;
+                    }
+
+                    // Final honesty check: pinpoint exactly what still references the chain mods
+                    // Group lingering references by the target record they point at
+                    var lingeringByMod = new Dictionary<ModKey, Dictionary<FormKey, (int Count, string Example)>>();
+                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                    {
+                        foreach (var link in rec.EnumerateFormLinks())
+                        {
+                            if (link.IsNull) continue;
+                            var targetMk = link.FormKey.ModKey;
+                            if (!modsToAbsorb.Contains(targetMk)) continue;
+
+                            if (!lingeringByMod.TryGetValue(targetMk, out var targets))
+                            {
+                                targets = new Dictionary<FormKey, (int, string)>();
+                                lingeringByMod[targetMk] = targets;
+                            }
+
+                            var referrer = $"{rec.EditorID ?? "(no EditorID)"} [{RecType(rec)}:{rec.FormKey.IDString()}]";
+                            if (!targets.TryGetValue(link.FormKey, out var entry))
+                                entry = (0, referrer);
+                            entry.Count++;
+                            targets[link.FormKey] = entry;
+                        }
+                    }
+
+                    if (lingeringByMod.Count == 0)
+                    {
+                        Console.WriteLine("All template-chain mods fully absorbed - safe to disable them.");
+                    }
+                    else
+                    {
+                        Console.WriteLine("WARNING: These mods are STILL referenced and must remain ENABLED:");
+                        foreach (var (mk, targets) in lingeringByMod)
+                        {
+                            Console.WriteLine($"\n  {mk.FileName} - {targets.Count} record(s) still referenced:");
+                            int shown = 0;
+                            foreach (var (targetFk, info) in targets)
+                            {
+                                if (shown++ >= 20)
+                                {
+                                    Console.WriteLine($"    ... and {targets.Count - 20} more record(s).");
+                                    break;
+                                }
+
+                                // Describe the target record itself
+                                string targetDesc = targetFk.ToString();
+                                if (state.LinkCache.TryResolve<IMajorRecordGetter>(targetFk, out var target))
+                                    targetDesc = $"{target.EditorID ?? "(no EditorID)"} [{RecType(target)}:{targetFk.IDString()}]";
+
+                                Console.WriteLine($"    {targetDesc}  <--  referenced by {info.Count} record(s), e.g. {info.Example}");
+                            }
+                        }
+                        Console.WriteLine("\nWhy: no copy of these records exists in the patch to redirect onto, so the");
+                        Console.WriteLine("references can't be dissolved (typically a tight circular reference). Add the");
+                        Console.WriteLine("listed mod to 'Do Not Merge These Mods' and keep it enabled.");
+                    }
+
+                    Console.WriteLine("--- Merge complete. Template mods and their dependencies can now be disabled. ---\n");
+                }
+            }
+
             // Delete previous split ESP files to avoid stale files in load order
             try
             {
                 var splitEspBaseName = state.PatchMod.ModKey.FileName.ToString().Replace(".esp", "");
-                var espPattern = $"{splitEspBaseName}[0-9]+.esp";
                 foreach (var file in Directory.GetFiles(state.DataFolderPath, $"{splitEspBaseName}*.esp"))
                 {
                     if (Regex.IsMatch(Path.GetFileName(file), $@"^{splitEspBaseName}_[0-9]+.esp$"))
