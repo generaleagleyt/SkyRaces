@@ -551,25 +551,52 @@ namespace SkyRaces
                     Console.WriteLine($"Found {modsToAbsorb.Count} mod(s) in the dependency chain:");
                     foreach (var mk in modsToAbsorb) Console.WriteLine($"  - {mk.FileName}");
 
-                    // Absorb repeatedly until record count stabilizes (handles multi-level chains)
-                    int lastCount = -1;
+                    // Absorb each chain mod EXACTLY ONCE. Re-scan between passes so that
+                    // deeper dependencies (only referenced after their parent is absorbed)
+                    // get picked up in the right order — without ever re-copying a mod.
+                    var processed = new HashSet<ModKey>();
                     for (int pass = 0; pass <= modsToAbsorb.Count; pass++)
                     {
-                        foreach (var mk in modsToAbsorb)
+                        var toDo = new HashSet<ModKey>();
+                        foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                            foreach (var link in rec.EnumerateFormLinks())
+                            {
+                                if (link.IsNull) continue;
+                                var mk = link.FormKey.ModKey;
+                                if (modsToAbsorb.Contains(mk) && !processed.Contains(mk))
+                                    toDo.Add(mk);
+                            }
+
+                        if (toDo.Count == 0) break;
+
+                        foreach (var mk in toDo)
                         {
+                            Console.WriteLine($"Absorbing {mk.FileName}...");
                             try
                             {
                                 state.PatchMod.DuplicateFromOnlyReferenced(state.LinkCache, mk, out var _);
                             }
                             catch (Exception ex)
                             {
-                                Console.WriteLine($"  Note: could not fully absorb {mk.FileName}: {ex.Message}");
+                                Console.WriteLine($"  Note: {mk.FileName}: {ex.Message}");
                             }
+                            processed.Add(mk); // never absorb the same mod twice
                         }
+                    }
 
-                        int currentCount = state.PatchMod.EnumerateMajorRecords().Count();
-                        if (currentCount == lastCount) break;
-                        lastCount = currentCount;
+                    // Final honesty check
+                    var leftover = new HashSet<ModKey>();
+                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                        foreach (var link in rec.EnumerateFormLinks())
+                            if (!link.IsNull && modsToAbsorb.Contains(link.FormKey.ModKey))
+                                leftover.Add(link.FormKey.ModKey);
+
+                    if (leftover.Count == 0)
+                        Console.WriteLine("All template-chain mods fully absorbed - safe to disable them.");
+                    else
+                    {
+                        Console.WriteLine("WARNING: These mods are STILL referenced and must remain ENABLED:");
+                        foreach (var mk in leftover) Console.WriteLine($"  - {mk.FileName}");
                     }
 
                     Console.WriteLine("--- Merge complete. Template mods and their dependencies can now be disabled. ---\n");
