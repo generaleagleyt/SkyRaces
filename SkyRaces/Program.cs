@@ -551,6 +551,10 @@ namespace SkyRaces
                     Console.WriteLine($"Found {modsToAbsorb.Count} mod(s) in the dependency chain:");
                     foreach (var mk in modsToAbsorb) Console.WriteLine($"  - {mk.FileName}");
 
+                    // Local helper to clean up Mutagen's type names for logging
+                    static string RecType(IMajorRecordGetter r) =>
+                        r.GetType().Name.Replace("BinaryOverlay", "").Replace("Getter", "");
+
                     // Absorb the chain. A record in mod A is sometimes only referenced AFTER
                     // mod B (absorbed later) is pulled in - e.g. a head part's "Valid Races"
                     // list or "Extra Parts". So we allow revisiting a mod across rounds, but we
@@ -615,11 +619,44 @@ namespace SkyRaces
                         }
                     }
 
-                    // Final honesty check: pinpoint exactly what still references the chain mods
-                    // Local helper to clean up Mutagen's type names for logging
-                    static string RecType(IMajorRecordGetter r) =>
-                        r.GetType().Name.Replace("BinaryOverlay", "").Replace("Getter", "");
+                    // Post-pass: some records copied in LATER still point at the ORIGINAL
+                    // chain record even though a COPY already exists in the patch (matched by
+                    // type + EditorID). Per-mod duplication cannot fix this by itself. Instead
+                    // of copying again (which would collide), redirect those references onto
+                    // the existing copies with a single remap.
 
+                    // Index every patch-owned copy by (type, EditorID)
+                    var copyByKey = new Dictionary<(string Type, string Eid), FormKey>();
+                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                    {
+                        if (!rec.FormKey.ModKey.Equals(state.PatchMod.ModKey)) continue;
+                        if (rec.EditorID == null) continue;
+                        copyByKey[(RecType(rec), rec.EditorID)] = rec.FormKey;
+                    }
+
+                    // Find lingering original references that have a matching copy, and remap
+                    var remap = new Dictionary<FormKey, FormKey>();
+                    foreach (var rec in state.PatchMod.EnumerateMajorRecords())
+                        foreach (var link in rec.EnumerateFormLinks())
+                        {
+                            if (link.IsNull) continue;
+                            if (!modsToAbsorb.Contains(link.FormKey.ModKey)) continue;
+                            if (remap.ContainsKey(link.FormKey)) continue;
+                            if (state.LinkCache.TryResolve<IMajorRecordGetter>(link.FormKey, out var orig)
+                                && orig.EditorID != null
+                                && copyByKey.TryGetValue((RecType(orig), orig.EditorID), out var copyFk))
+                            {
+                                remap[link.FormKey] = copyFk;
+                            }
+                        }
+
+                    if (remap.Count > 0)
+                    {
+                        Console.WriteLine($"Remapping {remap.Count} dangling reference(s) onto existing in-patch copies...");
+                        state.PatchMod.RemapLinks(remap);
+                    }
+
+                    // Final honesty check: pinpoint exactly what still references the chain mods
                     // Group lingering references by the target record they point at
                     var lingeringByMod = new Dictionary<ModKey, Dictionary<FormKey, (int Count, string Example)>>();
                     foreach (var rec in state.PatchMod.EnumerateMajorRecords())
