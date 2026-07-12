@@ -20,6 +20,14 @@ namespace SkyRaces
         [SynthesisTooltip("Folder for facegen output and temp data (e.g., C:\\Skyrim\\Data\\BeastLady). Required.")]
         public string OutputFolder { get; set; } = "   ";
 
+        [SynthesisSettingName("Merge Template Mods into Output")]
+        [SynthesisTooltip("If enabled, all records used from the Template Mods are copied into the SkyRaces output, so you can DISABLE the Template Mods afterward to free plugin slots. Note: increases the output plugin's record count.")]
+        public bool MergeTemplateMods { get; set; } = false;
+
+        [SynthesisSettingName("Do Not Merge These Mods")]
+        [SynthesisTooltip("Mods that will NEVER be absorbed even if referenced by templates (they stay as masters). Base-game masters are always protected. Add shared-resource mods here (e.g., a hair pack used by many other NPCs) that you intend to keep enabled.")]
+        public HashSet<ModKey> MergeExclusions { get; set; } = [];
+
         [SynthesisSettingName("Template Mods")]
         [SynthesisTooltip("Mods providing appearance templates (e.g., KZstyle-ARG.esp, FluffArgonians.esp). Add as many as you like.")]
         public HashSet<ModKey> ReplacerMods { get; set; } = [];
@@ -206,6 +214,7 @@ namespace SkyRaces
             var skippedTemplates = new Dictionary<string, string>();
             var filterReasons = new Dictionary<string, int>();
             var fileCopyOperations = new List<(string SourcePath, string DestPath)>();
+            var appearanceSeeds = new HashSet<FormKey>();
             var random = new Random();
             int successfulPatches = 0;
 
@@ -414,6 +423,17 @@ namespace SkyRaces
                 if (partsToCopy.Contains("NAM7")) patchedNpc.Weight = template.Weight != 0.0f ? template.Weight : 50.0f;
                 if (partsToCopy.Contains("NAM6")) patchedNpc.Race.SetTo(template.Race); // This changes the NPC's actual race to match the template!
 
+                // Collect appearance links as seeds for dependency-chain merging
+                if (settings.MergeTemplateMods)
+                {
+                    if (!template.Race.IsNull) appearanceSeeds.Add(template.Race.FormKey);
+                    foreach (var hp in template.HeadParts)
+                        if (!hp.IsNull) appearanceSeeds.Add(hp.FormKey);
+                    if (!template.WornArmor.IsNull) appearanceSeeds.Add(template.WornArmor.FormKey);
+                    if (!template.HeadTexture.IsNull) appearanceSeeds.Add(template.HeadTexture.FormKey);
+                    if (!template.HairColor.IsNull) appearanceSeeds.Add(template.HairColor.FormKey);
+                }
+
                 // Copy facegen files
                 var npcFid = npc.FormKey.IDString();
                 var templateFid = template.FormKey.IDString();
@@ -480,6 +500,81 @@ namespace SkyRaces
             }
 
             Console.WriteLine($"\nSuccessfully patched {successfulPatches} NPCs with randomized templates from the combined pool.");
+
+            // Merge the entire template dependency chain into the output so template mods
+            // AND their dependencies can be disabled afterward.
+            if (settings.MergeTemplateMods)
+            {
+                Console.WriteLine("\n--- Merging template dependency chain into output ---");
+
+                // Mods we must never absorb (kept as masters)
+                var protectedMods = new HashSet<ModKey>
+    {
+        ModKey.FromNameAndExtension("Skyrim.esm"),
+        ModKey.FromNameAndExtension("Update.esm"),
+        ModKey.FromNameAndExtension("Dawnguard.esm"),
+        ModKey.FromNameAndExtension("HearthFires.esm"),
+        ModKey.FromNameAndExtension("Dragonborn.esm"),
+    };
+                protectedMods.UnionWith(settings.MergeExclusions);
+
+                // Walk the reference graph from the copied appearance links
+                var modsToAbsorb = new HashSet<ModKey>();
+                var visited = new HashSet<FormKey>();
+                var toProcess = new Queue<FormKey>(appearanceSeeds);
+
+                while (toProcess.Count > 0)
+                {
+                    var fk = toProcess.Dequeue();
+                    if (fk.IsNull || !visited.Add(fk)) continue;
+
+                    var mk = fk.ModKey;
+                    if (mk == state.PatchMod.ModKey || protectedMods.Contains(mk)) continue;
+
+                    modsToAbsorb.Add(mk);
+
+                    if (state.LinkCache.TryResolve<IMajorRecordGetter>(fk, out var rec))
+                    {
+                        foreach (var link in rec.EnumerateFormLinks())
+                        {
+                            if (!link.IsNull) toProcess.Enqueue(link.FormKey);
+                        }
+                    }
+                }
+
+                if (modsToAbsorb.Count == 0)
+                {
+                    Console.WriteLine("No external template dependencies found to merge.");
+                }
+                else
+                {
+                    Console.WriteLine($"Found {modsToAbsorb.Count} mod(s) in the dependency chain:");
+                    foreach (var mk in modsToAbsorb) Console.WriteLine($"  - {mk.FileName}");
+
+                    // Absorb repeatedly until record count stabilizes (handles multi-level chains)
+                    int lastCount = -1;
+                    for (int pass = 0; pass <= modsToAbsorb.Count; pass++)
+                    {
+                        foreach (var mk in modsToAbsorb)
+                        {
+                            try
+                            {
+                                state.PatchMod.DuplicateFromOnlyReferenced(state.LinkCache, mk, out var _);
+                            }
+                            catch (Exception ex)
+                            {
+                                Console.WriteLine($"  Note: could not fully absorb {mk.FileName}: {ex.Message}");
+                            }
+                        }
+
+                        int currentCount = state.PatchMod.EnumerateMajorRecords().Count();
+                        if (currentCount == lastCount) break;
+                        lastCount = currentCount;
+                    }
+
+                    Console.WriteLine("--- Merge complete. Template mods and their dependencies can now be disabled. ---\n");
+                }
+            }
 
             // Delete previous split ESP files to avoid stale files in load order
             try
