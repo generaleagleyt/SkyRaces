@@ -13,6 +13,13 @@ using System.Threading;
 
 namespace SkyRaces
 {
+    public enum RaceHandlingMode
+    {
+        Change,      // Set the NPC's race to the template's race (a true race change)
+        Pseudocopy,  // Clone the NPC's own race and graft the template's appearance onto it
+        Leave        // Keep the NPC's original race untouched
+    }
+
     public class PatcherSettings
     {
 
@@ -39,6 +46,10 @@ namespace SkyRaces
         [SynthesisSettingName("Template Races")]
         [SynthesisTooltip("Races of templates in the Replacer Mods (e.g., ArgonianRaceKZ, HybridRace). Enter one or more race EditorIDs.")]
         public HashSet<string> TemplateRaces { get; set; } = [];
+
+        [SynthesisSettingName("Race Handling Mode")]
+        [SynthesisTooltip("How to set a patched NPC's race:\n- Change: switch the NPC to the template's race (the NPC gains the template race's stats/abilities). Best for 'become this race' setups.\n- Pseudocopy: create a hybrid race that keeps the NPC's ORIGINAL race stats/keywords/balance but looks like the template. Best for appearance-only changes on balanced modlists.\n- Leave: keep the NPC's original race untouched (only safe when template and original share the same body type).")]
+        public RaceHandlingMode RaceHandling { get; set; } = RaceHandlingMode.Change;
 
         [SynthesisSettingName("Preserve Last Run Appearances")]
         [SynthesisTooltip("If enabled, NPCs will reuse the exact templates assigned to them in the previous run, preventing random reassignment.")]
@@ -118,6 +129,122 @@ namespace SkyRaces
                     Console.WriteLine($"Failed to copy file from {sourcePath} to {destPath}: {ex.Message}");
                 }
             }
+        }
+
+        // Creates a "hybrid" race that keeps the NPC's ORIGINAL race (stats, skills, keywords,
+        // abilities - i.e. its balance) but grafts the TEMPLATE race's appearance-relevant
+        // fields (eyes, hairs, head data, skeleton, skin, facegen clamps) on top. Results are
+        // cached per (original, template) pair so only one race is generated per combination.
+        // Returns the original race FormKey unchanged if anything can't be resolved (safe fallback).
+        private static FormKey PseudoCopyRace(
+            FormKey originalRaceFk,
+            FormKey templateRaceFk,
+            Dictionary<(FormKey Original, FormKey Template), FormKey> cache,
+            IPatcherState<ISkyrimMod, ISkyrimModGetter> state)
+        {
+            if (cache.TryGetValue((originalRaceFk, templateRaceFk), out var cached))
+                return cached;
+
+            if (!state.LinkCache.TryResolve<IRaceGetter>(originalRaceFk, out var originalRace) ||
+                !state.LinkCache.TryResolve<IRaceGetter>(templateRaceFk, out var templateRace))
+            {
+                // Can't resolve one of the races - leave the NPC's race unchanged.
+                return originalRaceFk;
+            }
+
+            // Start as a full clone of the balanced original race (winning override)...
+            var newRace = state.PatchMod.Races.AddNew();
+            newRace.DeepCopyIn(originalRace);
+
+            // ...with a distinct EditorID so it never collides with the original.
+            newRace.EditorID = $"SkyRaces_{originalRace.EditorID ?? originalRaceFk.IDString()}_as_{templateRace.EditorID ?? templateRaceFk.IDString()}";
+
+            // NPC-only race.
+            newRace.Flags &= ~Race.Flag.Playable;
+
+            // --- Graft appearance-relevant fields from the template race ---
+            if (newRace.Eyes != null && templateRace.Eyes != null)
+            {
+                newRace.Eyes.Clear();
+                newRace.Eyes.AddRange(templateRace.Eyes);
+            }
+
+            if (newRace.FaceFxPhonemes != null && templateRace.FaceFxPhonemes != null)
+            {
+                newRace.FaceFxPhonemes.Clear();
+                newRace.FaceFxPhonemes.DeepCopyIn(templateRace.FaceFxPhonemes);
+            }
+
+            newRace.FacegenFaceClamp = templateRace.FacegenFaceClamp;
+            newRace.FacegenMainClamp = templateRace.FacegenMainClamp;
+
+            if (newRace.Hairs != null && templateRace.Hairs != null)
+            {
+                newRace.Hairs.Clear();
+                newRace.Hairs.AddRange(templateRace.Hairs);
+            }
+
+            if (newRace.HeadData != null && templateRace.HeadData != null)
+            {
+                if (newRace.HeadData.Female != null && templateRace.HeadData.Female != null)
+                {
+                    newRace.HeadData.Female.Clear();
+                    newRace.HeadData.Female.DeepCopyIn(templateRace.HeadData.Female);
+                }
+                if (newRace.HeadData.Male != null && templateRace.HeadData.Male != null)
+                {
+                    newRace.HeadData.Male.Clear();
+                    newRace.HeadData.Male.DeepCopyIn(templateRace.HeadData.Male);
+                }
+            }
+
+            if (newRace.MorphRace != null && templateRace.MorphRace != null)
+            {
+                newRace.MorphRace.SetTo(templateRace.MorphRace);
+            }
+
+            if (newRace.SkeletalModel != null && templateRace.SkeletalModel != null)
+            {
+                if (newRace.SkeletalModel.Female != null && templateRace.SkeletalModel.Female != null)
+                {
+                    newRace.SkeletalModel.Female.Clear();
+                    newRace.SkeletalModel.Female.DeepCopyIn(templateRace.SkeletalModel.Female);
+                }
+                if (newRace.SkeletalModel.Male != null && templateRace.SkeletalModel.Male != null)
+                {
+                    newRace.SkeletalModel.Male.Clear();
+                    newRace.SkeletalModel.Male.DeepCopyIn(templateRace.SkeletalModel.Male);
+                }
+            }
+
+            if (newRace.Skin != null && templateRace.Skin != null)
+            {
+                newRace.Skin.SetTo(templateRace.Skin);
+            }
+
+            // Cache before patching armor addons.
+            cache[(originalRaceFk, templateRaceFk)] = newRace.FormKey;
+
+            // Make sure armor/body renders for the new race: any ArmorAddon that supports the
+            // original OR template race must also list the new race in its Additional Races.
+            var newRaceLink = new FormLink<IRaceGetter>(newRace.FormKey);
+            foreach (var arma in state.LoadOrder.PriorityOrder.WinningOverrides<IArmorAddonGetter>())
+            {
+                bool supportsOriginal = arma.Race.FormKey == originalRaceFk
+                    || arma.AdditionalRaces.Any(r => r.FormKey == originalRaceFk);
+                bool supportsTemplate = arma.Race.FormKey == templateRaceFk
+                    || arma.AdditionalRaces.Any(r => r.FormKey == templateRaceFk);
+
+                if (supportsOriginal || supportsTemplate)
+                {
+                    var moddedArma = state.PatchMod.ArmorAddons.GetOrAddAsOverride(arma);
+                    if (!moddedArma.AdditionalRaces.Any(r => r.FormKey == newRace.FormKey))
+                        moddedArma.AdditionalRaces.Add(newRaceLink);
+                }
+            }
+
+            Console.WriteLine($"Pseudocopied race '{originalRace.EditorID}' -> '{newRace.EditorID}' (appearance from '{templateRace.EditorID}')");
+            return newRace.FormKey;
         }
 
         public static void Patch(IPatcherState<ISkyrimMod, ISkyrimModGetter> state)
@@ -215,6 +342,9 @@ namespace SkyRaces
             var filterReasons = new Dictionary<string, int>();
             var fileCopyOperations = new List<(string SourcePath, string DestPath)>();
             var appearanceSeeds = new HashSet<FormKey>();
+            // Cache of pseudocopied races, keyed by (original race, template race) so identical
+            // race pairs reuse one generated race instead of creating duplicates.
+            var pseudoCopiedRaces = new Dictionary<(FormKey Original, FormKey Template), FormKey>();
             var random = new Random();
             int successfulPatches = 0;
 
@@ -415,7 +545,29 @@ namespace SkyRaces
                 if (partsToCopy.Contains("FTST") && template.HeadTexture != null) patchedNpc.HeadTexture.SetTo(template.HeadTexture);
                 if (partsToCopy.Contains("HCLF") && template.HairColor != null) patchedNpc.HairColor.SetTo(template.HairColor);
                 if (partsToCopy.Contains("NAM7")) patchedNpc.Weight = template.Weight != 0.0f ? template.Weight : 50.0f;
-                if (partsToCopy.Contains("NAM6")) patchedNpc.Race.SetTo(template.Race); // This changes the NPC's actual race to match the template!
+                if (partsToCopy.Contains("NAM6"))
+                {
+                    switch (settings.RaceHandling)
+                    {
+                        case RaceHandlingMode.Change:
+                            // True race change: NPC becomes the template's race.
+                            patchedNpc.Race.SetTo(template.Race);
+                            break;
+
+                        case RaceHandlingMode.Pseudocopy:
+                            // Keep the NPC's original (balanced) race stats, but graft the
+                            // template's appearance onto a generated hybrid race. patchedNpc.Race
+                            // is still the ORIGINAL race at this point.
+                            var originalRaceFk = patchedNpc.Race.FormKey;
+                            var pseudoRaceFk = PseudoCopyRace(originalRaceFk, template.Race.FormKey, pseudoCopiedRaces, state);
+                            patchedNpc.Race.SetTo(pseudoRaceFk);
+                            break;
+
+                        case RaceHandlingMode.Leave:
+                            // Keep the NPC's original race exactly as-is.
+                            break;
+                    }
+                }
 
                 // Collect appearance links as seeds for dependency-chain merging
                 if (settings.MergeTemplateMods)
