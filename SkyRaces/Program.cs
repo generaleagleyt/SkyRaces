@@ -225,18 +225,24 @@ namespace SkyRaces
             // Cache before patching armor addons.
             cache[(originalRaceFk, templateRaceFk)] = newRace.FormKey;
 
-            // Make sure armor/body renders for the new race: any ArmorAddon that supports the
-            // original OR template race must also list the new race in its Additional Races.
+            // Register the new race ONLY on the armatures of its naked body (the Skin armor we
+            // grafted from the template race). Do NOT scan the whole load order adding the race
+            // to every armor that supports the original/template race - on a big modlist that is
+            // hundreds of multi-mod ARMAs, which explodes the master count AND drags their
+            // template-race references into the patch (the source of the dangling links). The
+            // base body is what needs the race to avoid neck seams.
             var newRaceLink = new FormLink<IRaceGetter>(newRace.FormKey);
-            foreach (var arma in state.LoadOrder.PriorityOrder.WinningOverrides<IArmorAddonGetter>())
-            {
-                bool supportsOriginal = arma.Race.FormKey == originalRaceFk
-                    || arma.AdditionalRaces.Any(r => r.FormKey == originalRaceFk);
-                bool supportsTemplate = arma.Race.FormKey == templateRaceFk
-                    || arma.AdditionalRaces.Any(r => r.FormKey == templateRaceFk);
+            var bodyArmors = new HashSet<FormKey>();
+            if (!newRace.Skin.IsNull) bodyArmors.Add(newRace.Skin.FormKey);
 
-                if (supportsOriginal || supportsTemplate)
+            foreach (var armorFk in bodyArmors)
+            {
+                if (!state.LinkCache.TryResolve<IArmorGetter>(armorFk, out var armor)) continue;
+                foreach (var aa in armor.Armature)
                 {
+                    if (aa.IsNull) continue;
+                    if (!state.LinkCache.TryResolve<IArmorAddonGetter>(aa.FormKey, out var arma)) continue;
+
                     var moddedArma = state.PatchMod.ArmorAddons.GetOrAddAsOverride(arma);
                     if (!moddedArma.AdditionalRaces.Any(r => r.FormKey == newRace.FormKey))
                         moddedArma.AdditionalRaces.Add(newRaceLink);
