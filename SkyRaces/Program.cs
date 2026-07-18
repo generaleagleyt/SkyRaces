@@ -39,6 +39,10 @@ namespace SkyRaces
         [SynthesisTooltip("Mods providing appearance templates (e.g., KZstyle-ARG.esp, FluffArgonians.esp). Add as many as you like.")]
         public HashSet<ModKey> ReplacerMods { get; set; } = [];
 
+        [SynthesisSettingName("Template Mods Without Facegen")]
+        [SynthesisTooltip("Template Mods whose templates have NO loose facegen files. Use for templates whose look comes from the RACE skin or worn armor rather than facegen. Best paired with 'Change' race handling so the target inherits the template race's skin. Do NOT list normal humanoid templates here, or you'll get the gray-face bug. Add a mod to EITHER this list OR 'Template Mods' - not both.")]
+        public HashSet<ModKey> NoFacegenTemplateMods { get; set; } = [];
+
         [SynthesisSettingName("Target Races to Patch")]
         [SynthesisTooltip("Races of NPCs to patch (e.g., ArgonianRace, ArgonianRaceVampire). Enter one or more race EditorIDs.")]
         public HashSet<string> TargetRacesToPatch { get; set; } = [];
@@ -269,12 +273,16 @@ namespace SkyRaces
                 throw new Exception("Output Folder cannot be the game's Data folder. This would permanently overwrite original facegen files. Please use a separate mod folder.");
             }
 
+            // Build the combined set of template mods to scan (facegen-required + no-facegen).
+            var allTemplateMods = new HashSet<ModKey>(settings.ReplacerMods ?? []);
+            allTemplateMods.UnionWith(settings.NoFacegenTemplateMods ?? []);
+
             // Validate Template Mods
-            if (settings.ReplacerMods == null || !settings.ReplacerMods.Any())
+            if (!allTemplateMods.Any())
             {
-                throw new Exception("No Template Mods specified. At least one mod is required.");
+                throw new Exception("No Template Mods specified. Add at least one mod to 'Template Mods' or 'Template Mods Without Facegen'.");
             }
-            var missingMods = settings.ReplacerMods.Where(m => !state.LoadOrder.ContainsKey(m)).ToList();
+            var missingMods = allTemplateMods.Where(m => !state.LoadOrder.ContainsKey(m)).ToList();
             if (missingMods.Any())
             {
                 throw new Exception($"The following Template Mods are not found in the load order: {string.Join(", ", missingMods.Select(m => m.FileName))}");
@@ -376,9 +384,9 @@ namespace SkyRaces
             var overrideCache = state.LoadOrder.PriorityOrder.WinningOverrides<INpcGetter>()
                 .ToDictionary(n => n.FormKey, n => n);
 
-            // Collect templates from ALL specified replacer mods
-            Console.WriteLine($"\nCollecting templates from {settings.ReplacerMods.Count} mod(s) for races: {string.Join(", ", settings.TemplateRaces)}...");
-            foreach (var replacerModKey in settings.ReplacerMods)
+            // Collect templates from ALL specified replacer mods (both lists combined)
+            Console.WriteLine($"\nCollecting templates from {allTemplateMods.Count} mod(s) for races: {string.Join(", ", settings.TemplateRaces)}...");
+            foreach (var replacerModKey in allTemplateMods)
             {
                 var mod = state.LoadOrder[replacerModKey].Mod;
                 if (mod == null) continue;
@@ -393,6 +401,14 @@ namespace SkyRaces
                         if (nifExists && ddsExists)
                         {
                             templatesByGender[isFemale].Add(npc);
+                        }
+                        else if (settings.NoFacegenTemplateMods.Contains(replacerModKey))
+                        {
+                            // This template mod is flagged as "no facegen needed" (templates whose look comes from the race skin / worn armor).
+                            // Add it to the pool anyway; the facegen copy step below is guarded so it simply copies
+                            // whatever files happen to exist (possibly none).
+                            templatesByGender[isFemale].Add(npc);
+                            Console.WriteLine($"[No-Facegen Template] Added {npc.EditorID ?? "Unnamed"} ({npc.FormKey}) from {replacerModKey.FileName} despite missing facegen (.nif: {nifExists}, .dds: {ddsExists}). Appearance relies on race skin / worn armor.");
                         }
                         else
                         {
@@ -597,8 +613,18 @@ namespace SkyRaces
                 var patchedNif = Path.Combine(outputFolder, "meshes", "actors", "character", "facegendata", "facegeom", npcModKey, $"00{npcFid}.nif");
                 var patchedDds = Path.Combine(outputFolder, "textures", "actors", "character", "facegendata", "facetint", npcModKey, $"00{npcFid}.dds");
 
-                fileCopyOperations.Add((templateNif, patchedNif));
-                fileCopyOperations.Add((templateDds, patchedDds));
+                // Only queue facegen files that actually exist. Templates from "Template Mods
+                // Without Facegen" may have no .nif/.dds; their look comes from the race skin /
+                // worn armor instead, so there's nothing to copy here.
+                if (File.Exists(templateNif))
+                    fileCopyOperations.Add((templateNif, patchedNif));
+                else
+                    Console.WriteLine($"[No-Facegen] Skipping .nif copy for {npc.EditorID ?? "Unnamed"} ({npc.FormKey}) - template {template.FormKey} has no facegen mesh.");
+
+                if (File.Exists(templateDds))
+                    fileCopyOperations.Add((templateDds, patchedDds));
+                else
+                    Console.WriteLine($"[No-Facegen] Skipping .dds copy for {npc.EditorID ?? "Unnamed"} ({npc.FormKey}) - template {template.FormKey} has no facetint texture.");
 
                 successfulPatches++;
                 patchedNpcs.Add(npc.FormKey);
