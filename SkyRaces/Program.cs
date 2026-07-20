@@ -480,7 +480,7 @@ namespace SkyRaces
                     continue;
                 }
 
-                INpcGetter? template = null;
+                INpcGetter template = null;
                 bool usePreserved = false;
 
                 // Check if we should preserve the last run's template for this NPC
@@ -583,6 +583,24 @@ namespace SkyRaces
                             var originalRaceFk = patchedNpc.Race.FormKey;
                             var pseudoRaceFk = PseudoCopyRace(originalRaceFk, template.Race.FormKey, pseudoCopiedRaces, state);
                             patchedNpc.Race.SetTo(pseudoRaceFk);
+
+                            // Register the pseudocopy race on the donor's WornArmor armatures too.
+                            // PseudoCopyRace only registers the race's naked Skin; donors whose look
+                            // comes from a custom body (e.g. D7_Chie_Body) would otherwise be invisible
+                            // because that armor's addons don't list the generated race.
+                            if (!template.WornArmor.IsNull &&
+                                state.LinkCache.TryResolve<IArmorGetter>(template.WornArmor.FormKey, out var pseudoWornArmor))
+                            {
+                                var pseudoRaceLink = new FormLink<IRaceGetter>(pseudoRaceFk);
+                                foreach (var aa in pseudoWornArmor.Armature)
+                                {
+                                    if (aa.IsNull) continue;
+                                    if (!state.LinkCache.TryResolve<IArmorAddonGetter>(aa.FormKey, out var arma)) continue;
+                                    var moddedArma = state.PatchMod.ArmorAddons.GetOrAddAsOverride(arma);
+                                    if (!moddedArma.AdditionalRaces.Any(r => r.FormKey == pseudoRaceFk))
+                                        moddedArma.AdditionalRaces.Add(pseudoRaceLink);
+                                }
+                            }
                             break;
 
                         case RaceHandlingMode.Leave:
